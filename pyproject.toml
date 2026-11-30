@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fraud-alert-agent"
+version = "1.0.0"
+description = "LangGraph fraud-alert investigation agent with tool use, guardrails, and human-in-the-loop approval — CLI and FastAPI service."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "langgraph==1.2.22",
+    "fastapi==0.165.0",
+    "uvicorn==0.54.0",
+    "httpx==0.28.1",
+    "pydantic==2.14.3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.2.0"]
+
+[tool.setuptools]
+packages = ["agent_app"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -1,0 +1,44 @@
+# Fraud Alert Agent — service + Ollama in one stack.
+#
+#   docker compose up --build
+#
+# First run pulls the Ollama chat model (~5 GB) via the one-shot
+# ollama-pull service; the app waits for that to finish before
+# starting, and seeds its demo database on first start. Models persist
+# in the ollama_models volume and the database (with its filed cases
+# and decision audit) in the agent_data volume, so later runs start
+# fast and keep state. The API is then at http://localhost:8000
+# (GET /health, GET /alerts, POST /alerts/A1/investigate).
+
+services:
+  ollama:
+    image: ollama/ollama:latest
+    volumes:
+      - ollama_models:/root/.ollama
+    ports:
+      - "11434:11434"
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    depends_on:
+      - ollama
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["sh", "-c", "ollama pull llama3.1:8b"]
+    restart: "no"
+
+  app:
+    build: .
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    volumes:
+      - agent_data:/app/data
+    ports:
+      - "8000:8000"
+
+volumes:
+  ollama_models:
+  agent_data:

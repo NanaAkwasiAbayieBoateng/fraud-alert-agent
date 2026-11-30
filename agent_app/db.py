@@ -1,6 +1,15 @@
 """Local SQLite database with deterministic synthetic seed data.
 
-Tables: ``accounts``, ``transactions``, ``alerts``. Alert ``A1`` is the
+Tables: ``accounts``, ``transactions``, ``alerts`` — plus the service
+tables ``investigations`` and ``decisions``, which are the audit
+record of the production service: every investigation the API runs is
+stored (status, draft, steps, tokens), and every human decision on a
+draft is stored with who decided and why. The service tables are
+created by a migration (``CREATE TABLE IF NOT EXISTS``), so a database
+seeded by an older version gains them in place via ``ensure_db``
+without losing its alerts.
+
+Alert ``A1`` is the
 demo alert: a $2,450 electronics purchase at 03:12 from a brand-new
 merchant on an account whose typical spend is under $120, preceded by two
 small "test" charges. One transaction memo deliberately contains an email
@@ -14,6 +23,7 @@ from __future__ import annotations
 import argparse
 import os
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCHEMA = """
@@ -43,6 +53,30 @@ CREATE TABLE alerts (
     severity   TEXT NOT NULL,
     status     TEXT NOT NULL,
     created_at TEXT NOT NULL
+);
+"""
+
+# Service tables, kept separate from SCHEMA so existing databases can
+# gain them without a reseed (IF NOT EXISTS makes this idempotent).
+MIGRATION = """
+CREATE TABLE IF NOT EXISTS investigations (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_id     TEXT NOT NULL REFERENCES alerts(alert_id),
+    status       TEXT NOT NULL,
+    plan         TEXT,
+    draft        TEXT,
+    steps        INTEGER NOT NULL DEFAULT 0,
+    tokens_spent INTEGER NOT NULL DEFAULT 0,
+    error        TEXT,
+    created_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS decisions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    alert_id   TEXT NOT NULL REFERENCES alerts(alert_id),
+    decision   TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    reason     TEXT NOT NULL DEFAULT '',
+    decided_at TEXT NOT NULL
 );
 """
 
@@ -100,6 +134,7 @@ def seed(path: Path | str) -> Path:
     conn = sqlite3.connect(path)
     try:
         conn.executescript(SCHEMA)
+        conn.executescript(MIGRATION)
         conn.executemany("INSERT INTO accounts VALUES (?,?,?,?,?,?)", ACCOUNTS)
         conn.executemany("INSERT INTO transactions VALUES (?,?,?,?,?,?,?,?)", TRANSACTIONS)
         conn.executemany("INSERT INTO alerts VALUES (?,?,?,?,?,?,?)", ALERTS)
@@ -110,9 +145,16 @@ def seed(path: Path | str) -> Path:
 
 
 def ensure_db(path: Path | str) -> Path:
+    """Seed if missing; migrate in place if it already exists."""
     path = Path(path)
     if not path.exists():
-        seed(path)
+        return seed(path)
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(MIGRATION)
+        conn.commit()
+    finally:
+        conn.close()
     return path
 
 
@@ -155,6 +197,100 @@ def set_alert_status(db_path: Path | str, alert_id: str, status: str) -> None:
         conn.commit()
     finally:
         conn.close()
+
+
+# -- service audit record: investigations and human decisions -----------
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _read(db_path: Path | str, sql: str, params: tuple) -> list[dict]:
+    conn = sqlite3.connect(f"file:{Path(db_path).as_posix()}?mode=ro", uri=True)
+    try:
+        return _row_dicts(conn, sql, params)
+    finally:
+        conn.close()
+
+
+def list_alerts(db_path: Path | str) -> list[dict]:
+    return _read(db_path, "SELECT * FROM alerts ORDER BY created_at, alert_id", ())
+
+
+def save_investigation(db_path: Path | str, record: dict) -> int:
+    """Persist one finished investigation run; returns its row id."""
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute(
+            "INSERT INTO investigations "
+            "(alert_id, status, plan, draft, steps, tokens_spent, error, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?)",
+            (
+                record["alert_id"],
+                record["status"],
+                record.get("plan"),
+                record.get("draft"),
+                record.get("steps", 0),
+                record.get("tokens_spent", 0),
+                record.get("error"),
+                _now(),
+            ),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def get_latest_investigation(db_path: Path | str, alert_id: str) -> dict | None:
+    rows = _read(
+        db_path,
+        "SELECT * FROM investigations WHERE alert_id = ? ORDER BY id DESC LIMIT 1",
+        (alert_id,),
+    )
+    return rows[0] if rows else None
+
+
+def update_investigation_status(db_path: Path | str, investigation_id: int, status: str) -> None:
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            "UPDATE investigations SET status = ? WHERE id = ?", (status, investigation_id)
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def record_decision(
+    db_path: Path | str,
+    alert_id: str,
+    decision: str,
+    decided_by: str,
+    reason: str = "",
+) -> int:
+    """Persist a human decision ('approved' or 'rejected'); returns its row id."""
+    if decision not in ("approved", "rejected"):
+        raise ValueError(f"unknown decision: {decision!r}")
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute(
+            "INSERT INTO decisions (alert_id, decision, decided_by, reason, decided_at) "
+            "VALUES (?,?,?,?,?)",
+            (alert_id, decision, decided_by, reason, _now()),
+        )
+        conn.commit()
+        return int(cur.lastrowid)
+    finally:
+        conn.close()
+
+
+def list_decisions(db_path: Path | str, alert_id: str) -> list[dict]:
+    return _read(
+        db_path,
+        "SELECT * FROM decisions WHERE alert_id = ? ORDER BY id",
+        (alert_id,),
+    )
 
 
 def main() -> int:

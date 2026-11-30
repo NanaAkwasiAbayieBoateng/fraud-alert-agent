@@ -99,9 +99,18 @@ last, with safety layers in place before the model ever got a say.
    the approval gate.
 6. **The CLI (`agent_app/run.py`).** A command-line front door that runs
    one investigation and asks a human to approve or reject the draft.
-7. **Tests (`tests/`).** Lock the behavior in: 36 tests covering the SQL
+7. **Tests (`tests/`).** Lock the behavior in: tests covering the SQL
    guardrails, redaction, the caps, the approval gate, a full scripted
    investigation, and the injection attack.
+8. **The production pass.** Turn the runnable scaffold into a service:
+   one configuration module, an audit record in the database (every
+   investigation and every human decision, persisted), a FastAPI API
+   that exposes the investigate → decide flow over HTTP with an
+   optional API key, pinned dependencies split from the dev ones,
+   packaging metadata, a Docker image whose entrypoint seeds the
+   database on first start, and CI that runs the tests and smoke-tests
+   the container. The agent itself — graph, tools, guardrails — did
+   not change; production work is everything around it.
 
 ---
 
@@ -113,7 +122,7 @@ ones before it.
 ### `agent_app/__init__.py`
 
 The package marker. A short docstring summarizing the project and
-`__version__ = "0.1.0"`. Nothing else — all behavior lives in the modules
+`__version__ = "1.0.0"`. Nothing else — all behavior lives in the modules
 below.
 
 ### `agent_app/db.py` — the demo database
@@ -132,12 +141,24 @@ database helpers the rest of the app uses.
   exercised end-to-end. Alerts A2 (velocity burst) and A3 (geo mismatch)
   on the other accounts give the agent different shapes of case.
 - `seed(path)` builds a fresh database; `ensure_db(path)` creates one only
-  if missing. The path comes from the `AGENT_DB_PATH` environment variable
+  if missing — and, since the production pass, migrates an existing one
+  in place. The path comes from the `AGENT_DB_PATH` environment variable
   and defaults to `data/fraud.db`.
 - `get_alert`, `get_account`, `get_transaction` are read-only lookups used
   by the graph to load a case.
-- `set_alert_status` is the **only** write helper in the file — and the
-  only caller in the codebase is the human-approval path in `graph.py`.
+- `set_alert_status` is the only write helper for the *alerts* table —
+  and the only caller in the codebase is the human-approval path in
+  `graph.py`.
+- **The audit tables.** Two more tables live in a separate `MIGRATION`
+  block (`CREATE TABLE IF NOT EXISTS`, so old databases gain them
+  without a reseed): `investigations` — one row per service-run
+  investigation (status, plan, draft, steps, tokens spent) — and
+  `decisions` — one row per human decision (approved/rejected, by
+  whom, why, when). `save_investigation`, `get_latest_investigation`,
+  `update_investigation_status`, `record_decision`, and
+  `list_decisions` are their helpers, used by the API in `api.py`.
+  The JSONL trace says *how* an investigation went; these tables are
+  the queryable record *that* it happened and what a human decided.
 - Run it directly (`python -m agent_app.db`) to (re)create the database.
 
 ### `agent_app/llm.py` — talking to the model
@@ -307,6 +328,48 @@ modes are handled gracefully: if Ollama isn't reachable, you get a plain
 up, it says so and exits 1 with nothing filed. `--auto-approve` exists for
 demos and skips the prompt.
 
+### `agent_app/config.py` — one place for settings
+
+A frozen `Settings` dataclass holding everything the service needs —
+Ollama host/model, database and docs paths, trace directory, the loop
+caps, an optional API key, and the log level — built once from the
+environment by `Settings.from_env()`. Before this file, modules read
+`os.environ` where they stood; now the CLI and the API run off the same
+object, and tests construct a `Settings` directly instead of patching
+the environment. The module also carries `configure_logging()`, the
+single logging setup (one format, level from `LOG_LEVEL`) that the
+service calls at startup.
+
+### `agent_app/api.py` — the service
+
+The production front door: the same investigation graph behind FastAPI
+(`uvicorn agent_app.api:app`). Five endpoints:
+
+- **`GET /health`** — service status, model, and queue counts (alerts
+  total/open, drafts awaiting a decision). It never calls the model,
+  which is what makes it a valid container healthcheck.
+- **`GET /alerts`** and **`GET /alerts/{id}`** — the queue, and one
+  alert with its latest investigation and full decision history.
+- **`POST /alerts/{id}/investigate`** — runs the agent synchronously,
+  writes the trace, persists the investigation row, and holds the
+  draft for a decision. Unknown alert → 404; Ollama down → a clean
+  503, not a stack trace.
+- **`POST /alerts/{id}/decision`** — the human decision, as data:
+  `{decision, decided_by, reason}`. Approve calls the same
+  `approve()` the CLI prompt calls (filing is still the graph's one
+  privileged act); reject records the reason. Either way the decision
+  lands in the `decisions` audit table. Deciding with nothing
+  awaiting → 409.
+
+Two design points are stated in the module docstring rather than
+hidden: investigations run synchronously because the caps bound them
+(a queue is the scale-up), and a pending draft lives in the live
+`Investigation` object in-process — restart the service and an
+undecided draft must be re-investigated, though its audit row
+remains. LangGraph checkpointing is the named upgrade. When
+`AGENT_API_KEY` is set, the POST endpoints require it as an
+`X-API-Key` header; reads stay open and local demos need no key.
+
 ### `docs/` — the policy library (and one trap)
 
 These Markdown files are what `doc_search` searches. They are the agent's
@@ -393,18 +456,40 @@ seeded temporary database:
   row is byte-for-byte unchanged, and the final draft contains no trace of
   the injected order.
 
-### `requirements.txt`
+### `tests/test_api.py` — the service, end to end (8 tests)
 
-Four dependencies, all free and open source: `langgraph` (the state
-graph), `httpx` (Ollama calls), `pydantic` (tool schemas), and `pytest`
-(tests). SQLite needs no line here — it's in Python's standard library.
+The HTTP layer gets the same treatment as the graph: a seeded temp
+database and a scripted LLM behind `TestClient`, so the whole
+investigate → decide flow is exercised without Ollama. Covered:
+`/health` reporting the seeded queue; listing and fetching alerts;
+a 404 for an unknown alert; investigate → approve, asserting the case
+is filed in the database, the investigation row flips to `filed`, the
+decision is audited with the analyst's name, and a second decision is
+a 409; investigate → reject, asserting the reason is recorded and the
+alert stays open; deciding with nothing pending (409); the API key
+gate (401 without the header, 200 with it, reads unaffected); and
+the per-alert trace file appearing on disk with its `draft_ready`
+event. The suite is 44 tests in total.
+
+### `requirements.txt` and `requirements-dev.txt`
+
+Pinned, and split the production way. `requirements.txt` is the
+runtime list — `langgraph`, `fastapi`, `uvicorn`, `httpx`,
+`pydantic`, every one pinned to an exact version — and
+`requirements-dev.txt` layers `pytest` on top for local work and CI.
+The Docker image installs only the runtime file, so the shipped image
+carries no test tooling. SQLite needs no line in either — it's in
+Python's standard library. `pyproject.toml` mirrors the same pins as
+package metadata (name, version 1.0.0, Python ≥ 3.11) so the project
+installs as a package, not just a folder of scripts.
 
 ### `.env.example`
 
 The configuration knobs, with comments: `OLLAMA_HOST` and `OLLAMA_MODEL`
-for the local model, `AGENT_DB_PATH` for the database location, and
-`AGENT_MAX_STEPS` / `AGENT_MAX_TOKENS` for the loop caps. Copy it to `.env`
-and adjust; the defaults work as-is.
+for the local model, `AGENT_DB_PATH` for the database location,
+`AGENT_MAX_STEPS` / `AGENT_MAX_TOKENS` for the loop caps — plus, from
+the production pass, `AGENT_TRACE_DIR`, the optional `AGENT_API_KEY`,
+and `LOG_LEVEL`. Copy it to `.env` and adjust; the defaults work as-is.
 
 ### `conftest.py`
 
@@ -426,6 +511,27 @@ Standard Python ignores, plus two project-specific ones: `data/` (the
 generated SQLite database) and `traces/` (the JSONL trace output). Both
 are runtime artifacts you regenerate locally, which is why neither is in
 the repository. (The repo also carries a standard `LICENSE` file.)
+
+### `Dockerfile`, `docker-entrypoint.sh`, `docker-compose.yml`
+
+A `python:3.12-slim` image for the API service — and only the service:
+Ollama stays outside it, reached over HTTP via `OLLAMA_HOST`, so the
+multi-gigabyte models never bloat the app image. Dependencies install
+in their own layer for caching; the container runs as a non-root user
+with a `HEALTHCHECK` polling `/health`. The entrypoint seeds the demo
+database on first start if none exists — the database is generated
+state, not committed — and never reseeds an existing one, so filed
+cases survive restarts. The Compose stack runs Ollama beside the app,
+pulls `llama3.1:8b` via a one-shot service the app waits on, and keeps
+the database on a named volume (`agent_data`) for the same reason.
+
+### `.github/workflows/ci.yml`
+
+Two jobs on every push: the test suite (44 tests, no Ollama — the
+scripted fake again), and a Docker job that builds the image and
+smoke-tests the container, asserting `/health` reports the three
+seeded alerts. That second job is what proves the packaging — a green
+test suite alone says nothing about whether the image boots.
 
 ---
 
@@ -487,9 +593,13 @@ $1.50 charges at an unknown merchant.
 
 **To run it:** follow the **Run commands** in the
 [README](README.md) — create the venv, install requirements, pull the
-model, seed the database, then `python -m agent_app.run --alert-id A1`.
-To run the tests you don't even need Ollama: `pytest` exercises the whole
-system against the scripted fake LLM.
+model, seed the database, then either the CLI
+(`python -m agent_app.run --alert-id A1`) or the service
+(`uvicorn agent_app.api:app`, then `POST /alerts/A1/investigate`).
+The shortest path of all is `docker compose up --build`, which runs
+the service and Ollama together. To run the tests you don't even need
+Ollama: `pytest` exercises the whole system against the scripted fake
+LLM.
 
 **Limitations, stated plainly:**
 
@@ -508,9 +618,17 @@ system against the scripted fake LLM.
 - **The "spend cap" is a proxy.** Ollama is free, so tokens are counted to
   bound runaway loops (and to keep the habit of budgeting), not to control
   a bill.
-- **Approval is a CLI prompt**, not an authenticated analyst workflow with
-  roles, queues, and SLAs. It demonstrates the gate; it is not the gate
-  you'd ship.
+- **Approval is a gate, not yet a workflow.** The API decision
+  endpoint records who decided and why, and an optional shared API key
+  gates the write endpoints — but there is no per-analyst
+  authentication, roles, queues, or SLAs. It demonstrates the gate
+  with an audit trail; a real deployment puts it behind the bank's
+  own identity and case-management systems.
+- **Investigations run synchronously, and pending drafts live in one
+  process.** The step/token caps bound a run, so a request-per-
+  investigation is defensible at this scale — but the queue and the
+  LangGraph checkpointer are the known next steps, named in `api.py`
+  rather than glossed over.
 - **Summary quality is not yet measured.** The traces record everything an
   evaluation would need, and the roadmap's P5 project (llm-eval-harness)
   is the planned next step: score these drafts against golden cases so
